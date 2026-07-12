@@ -40,12 +40,12 @@ class AlphaGenomeEncoder(FoundationEncoder):
         "alphagenome": {
             "default_layer": "embeddings_1bp",
             "embedding_dim": 1536,
-            "context_length": 1_000_000,
+            "context_length": 1_048_576,
         },
         "alphagenome_128bp": {
             "default_layer": "embeddings_128bp",
             "embedding_dim": 3072,
-            "context_length": 1_000_000,
+            "context_length": 1_048_576,
         },
     }
 
@@ -103,11 +103,16 @@ class AlphaGenomeEncoder(FoundationEncoder):
         if not (platforms & {"cuda", "gpu"}):
             jax_device = jax.devices("cpu")[0]
 
-        # Try local weights first, fall back to HuggingFace
-        if self.weights_path and Path(self.weights_path).exists():
-            self._model = dna_model.create_from_huggingface(self.weights_path, device=jax_device)
-        else:
-            self._model = dna_model.create_from_huggingface("all_folds", device=jax_device)
+        self._model = self._create_model(dna_model, jax_device)
+
+    def _create_model(self, dna_model: Any, jax_device: Any) -> Any:
+        """Create from a local checkpoint or the gated Hugging Face release."""
+        if self.weights_path:
+            checkpoint = Path(self.weights_path).expanduser().resolve()
+            if not checkpoint.exists():
+                raise FileNotFoundError(f"AlphaGenome weights do not exist: {checkpoint}")
+            return dna_model.create(str(checkpoint), device=jax_device)
+        return dna_model.create_from_huggingface("all_folds", device=jax_device)
 
     @staticmethod
     def _patch_jax_memory_compat(dna_model_module) -> None:
@@ -123,9 +128,6 @@ class AlphaGenomeEncoder(FoundationEncoder):
         # Check if jax.memory exists
         if hasattr(jax, "memory"):
             return  # No patch needed
-
-        # Monkey-patch the _upcast_single_batch_predictions function
-        original_func = dna_model_module._upcast_single_batch_predictions
 
         @functools.partial(jax.jit, static_argnames=["transfer_to_host"])
         def patched_upcast_single_batch_predictions(x, *, transfer_to_host=True):
@@ -221,9 +223,7 @@ class AlphaGenomeEncoder(FoundationEncoder):
             JAX array of embeddings, mean-pooled over sequence length.
             Shape: (1, embedding_dim)
         """
-        import jax
         import jax.numpy as jnp
-        import numpy as np
 
         # Get raw model output by calling internal apply_fn
         # AlphaGenome's public API filters out embeddings, so we need to call
@@ -267,13 +267,10 @@ class AlphaGenomeEncoder(FoundationEncoder):
         Returns:
             Dict of raw predictions including embeddings_1bp.
         """
-        import functools
-
         import haiku as hk
         import jax
         import jax.numpy as jnp
         import jmp
-        import numpy as np
         from alphagenome_research.model import model as ag_model
         from alphagenome_research.model.metadata import metadata as metadata_lib
 
@@ -473,9 +470,7 @@ class AlphaGenomeEncoder(FoundationEncoder):
             ontology_terms=None,
         )
 
-        from alphagenome_research.model.metadata import metadata as metadata_lib
-        from alphagenome.models import dna_model as dna_model_lib
-        meta = metadata_lib.load(dna_model_lib.Organism.HOMO_SAPIENS)
+        meta = self._load_human_metadata()
 
         results = {}
         for ot in requested_ots:
@@ -487,6 +482,18 @@ class AlphaGenomeEncoder(FoundationEncoder):
             df = getattr(meta, attr_name, None)
             if df is None:
                 continue
+            padding = np.asarray(meta.padding[ot], dtype=bool)
+            if padding.shape != (len(df),):
+                raise ValueError(
+                    f"Metadata padding mask for {ot.name} has shape {padding.shape}; "
+                    f"expected {(len(df),)}"
+                )
+            df = df.loc[~padding].reset_index(drop=True)
+            if track_data.values.shape[1] != len(df):
+                raise ValueError(
+                    f"Prediction columns for {ot.name} ({track_data.values.shape[1]}) "
+                    f"do not match filtered metadata rows ({len(df)})"
+                )
 
             ot_term_strs = []
             for _, row in df.iterrows():
@@ -503,7 +510,7 @@ class AlphaGenomeEncoder(FoundationEncoder):
 
                 values_1d = np.asarray(track_data.values[:, idx], dtype=np.float32)
 
-                resolution = 128 if ot.name in ("CHIP_TF", "CHIP_HISTONE") else 1
+                resolution = int(meta.resolution(ot))
                 cell_type = ""
                 for term, name in {
                     "EFO:0001187": "HepG2",
@@ -523,3 +530,10 @@ class AlphaGenomeEncoder(FoundationEncoder):
                     "values": values_1d,
                 }
         return results
+
+    @staticmethod
+    def _load_human_metadata() -> Any:
+        from alphagenome.models import dna_model as dna_model_lib
+        from alphagenome_research.model.metadata import metadata as metadata_lib
+
+        return metadata_lib.load(dna_model_lib.Organism.HOMO_SAPIENS)

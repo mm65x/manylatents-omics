@@ -32,6 +32,13 @@ popgen = ["pandas-plink>=2.2.9"]
 # Protein + RNA encoders (ESM3 + Orthrus, torch 2.5.x compatible)
 # DNA encoder (Evo2) requires separate venv — see scripts/setup-dna-venv.sh
 dogma = ["esm>=3.0", "orthrus", "mamba-ssm==2.2.6.post3"]
+alphagenome = [
+    "alphagenome @ git+https://github.com/google-deepmind/alphagenome.git@0ed005c87493f284f57ab791a4d9e873f46514b0",
+    "alphagenome-research @ git+https://github.com/google-deepmind/alphagenome_research.git@232fc695d1eab27bac9e94bcd4b50499139ba4e1",
+    "huggingface-hub==1.23.0",
+    "pyfaidx==0.9.0.4",
+    "torch-jax-interop==0.0.8",
+]
 
 # Utilities
 gpu = ["faiss-gpu-cu12"]

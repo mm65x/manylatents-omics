@@ -1,5 +1,10 @@
 """Tests for AlphaGenomeEncoder."""
 
+from enum import Enum
+from types import SimpleNamespace
+
+import numpy as np
+import pandas as pd
 import pytest
 import torch
 
@@ -29,7 +34,80 @@ class TestAlphaGenomeEncoderUnit:
         from manylatents.dogma.encoders import AlphaGenomeEncoder
 
         encoder = AlphaGenomeEncoder(device="cpu")
-        assert encoder.context_length == 1_000_000
+        assert encoder.context_length == 1_048_576
+
+    def test_local_weights_use_checkpoint_loader(self, tmp_path):
+        from manylatents.dogma.encoders import AlphaGenomeEncoder
+
+        weights = tmp_path / "checkpoint"
+        weights.mkdir()
+        calls = []
+
+        class ModelFactory:
+            @staticmethod
+            def create(path, *, device):
+                calls.append((path, device))
+                return "model"
+
+            @staticmethod
+            def create_from_huggingface(*args, **kwargs):
+                raise AssertionError("local checkpoints must not use the Hub loader")
+
+        encoder = AlphaGenomeEncoder(device="cpu", weights_path=str(weights))
+        assert encoder._create_model(ModelFactory, "cpu-device") == "model"
+        assert calls == [(str(weights.resolve()), "cpu-device")]
+
+    def test_missing_local_weights_fail_before_hub_login(self, tmp_path):
+        from manylatents.dogma.encoders import AlphaGenomeEncoder
+
+        missing = tmp_path / "missing"
+        encoder = AlphaGenomeEncoder(device="cpu", weights_path=str(missing))
+        with pytest.raises(FileNotFoundError, match="weights do not exist"):
+            encoder._create_model(SimpleNamespace(), None)
+
+    def test_predict_tracks_selects_exact_metadata_rows(self, monkeypatch):
+        from manylatents.dogma.encoders import AlphaGenomeEncoder
+
+        class OutputType(Enum):
+            DNASE = 1
+
+        assay_id = "DNASE/EFO:0001187 DNase-seq/."
+        metadata = SimpleNamespace(
+            dnase=pd.DataFrame(
+                {
+                    "name": ["padding", "other", "EFO:0001187 DNase-seq"],
+                    "strand": [".", ".", "."],
+                }
+            ),
+            padding={OutputType.DNASE: np.array([True, False, False])},
+            resolution=lambda output_type: 1,
+        )
+        track_data = SimpleNamespace(
+            values=np.column_stack((np.zeros(32), np.arange(32, dtype=np.float32)))
+        )
+
+        class Model:
+            def predict_sequence(self, sequence, requested_outputs, ontology_terms):
+                assert sequence == "A" * 32
+                assert requested_outputs == [OutputType.DNASE]
+                assert ontology_terms is None
+                return SimpleNamespace(get=lambda output_type: track_data)
+
+        encoder = AlphaGenomeEncoder(device="cpu")
+        encoder._model = Model()
+        encoder._dna_model = SimpleNamespace(OutputType=OutputType)
+        monkeypatch.setattr(encoder, "_load_human_metadata", lambda: metadata)
+
+        result = encoder.predict_tracks(
+            "A" * 32,
+            [assay_id],
+            {"chrom": "chr1", "start_0based": 10, "end_0based": 42},
+        )
+
+        assert set(result) == {assay_id}
+        assert result[assay_id]["cell_type"] == "HepG2"
+        assert result[assay_id]["resolution_bp"] == 1
+        np.testing.assert_array_equal(result[assay_id]["values"], np.arange(32))
 
     def test_invalid_model_name(self):
         """Should raise ValueError for invalid model_name."""
